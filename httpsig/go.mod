@@ -3,7 +3,7 @@ module github.com/jc-lab/noiseauth/httpsig
 go 1.27.0
 
 require (
-	github.com/jc-lab/noiseauth v0.0.0-00010101000000-000000000000
+	github.com/jc-lab/noiseauth v0.0.2
 	github.com/yaronf/httpsign v0.6.5
 )
 
