@@ -175,7 +175,7 @@ func (s *Server) HandleNew(w http.ResponseWriter, r *http.Request) {
 	}, now)
 	switch {
 	case errors.Is(err, ErrSourceFull):
-		w.Header().Set("Retry-After", strconv.Itoa(max(1, int(s.cfg.ConfirmTimeout/time.Second))))
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(s.cfg.ConfirmTimeout)))
 		s.fail(w, r, &Error{Status: http.StatusTooManyRequests, Message: "too many pending handshakes from this address, retry later", Cause: err})
 		return
 	case errors.Is(err, ErrPendingFull):
@@ -268,6 +268,13 @@ func WriteError(w http.ResponseWriter, e *Error) {
 	h.Set("Cache-Control", "no-store")
 	w.WriteHeader(e.Status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": e.Message})
+}
+
+func retryAfterSeconds(d time.Duration) int {
+	if n := int(d / time.Second); n > 1 {
+		return n
+	}
+	return 1
 }
 
 // RandomID returns 18 random bytes as base64url (24 characters).

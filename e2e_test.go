@@ -11,7 +11,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,26 +18,24 @@ import (
 
 	"github.com/jc-lab/noiseauth"
 	"github.com/jc-lab/noiseauth/client"
-	"github.com/jc-lab/noiseauth/httpsig"
 	"github.com/jc-lab/noiseauth/server"
 )
 
 var prologue = []byte("noiseauth-test/v1")
 
-const keyInfo = "noiseauth-test/hmac/v1"
+const keyInfo = "noiseauth-test/app-key/v1"
 
-// app is a minimal application on top of noiseauth: an allow-list, an
-// in-memory session table and one signed endpoint.
+// app is a minimal application on top of noiseauth (no httpsig): an
+// allow-list checked in OnConfirm and an in-memory session table.
 type app struct {
 	t       *testing.T
 	ts      *httptest.Server
 	srv     *server.Server
 	serverK noiseauth.Keypair
-	nonces  *httpsig.MemoryNonceStore
 
 	mu       sync.Mutex
 	allowed  map[string]bool
-	sessions map[string][]byte // session id -> hmac key
+	sessions map[string][]byte // session id -> derived key
 	aborted  atomic.Int32
 }
 
@@ -49,7 +46,7 @@ type hello struct {
 func newApp(t *testing.T, mutate func(*server.Config)) *app {
 	t.Helper()
 	skp, _ := noiseauth.GenerateKeypair()
-	a := &app{t: t, serverK: skp, nonces: httpsig.NewMemoryNonceStore(), allowed: map[string]bool{}, sessions: map[string][]byte{}}
+	a := &app{t: t, serverK: skp, allowed: map[string]bool{}, sessions: map[string][]byte{}}
 	cfg := server.Config{
 		Noise:     noiseauth.Config{Static: skp, Prologue: prologue},
 		OnConfirm: a.onConfirm,
@@ -63,29 +60,23 @@ func newApp(t *testing.T, mutate func(*server.Config)) *app {
 		t.Fatal(err)
 	}
 	a.srv = srv
-	v := &httpsig.Verifier{
-		Keys: httpsig.KeyStoreFunc(func(_ context.Context, id string) (*httpsig.Key, error) {
-			a.mu.Lock()
-			defer a.mu.Unlock()
-			if k := a.sessions[id]; k != nil {
-				return &httpsig.Key{Secret: k, Data: "session:" + id}, nil
-			}
-			return nil, nil
-		}),
-		Nonces: a.nonces,
-	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /session/new", srv.HandleNew)
-	mux.HandleFunc("POST /session/confirm", srv.HandleConfirm)
-	mux.Handle("POST /echo", v.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		req := httpsig.FromContext(r.Context())
-		body, _ := io.ReadAll(r.Body)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]string{"data": req.Key.Data.(string), "echo": string(body)})
-	})))
-	a.ts = httptest.NewServer(mux)
+	a.ts = httptest.NewServer(a.mux(nil))
 	t.Cleanup(a.ts.Close)
 	return a
+}
+
+// mux routes the handshake; onConfirm, if set, runs before HandleConfirm.
+// (Method patterns like "POST /x" need Go 1.22; this module targets 1.19.)
+func (a *app) mux(onConfirm func()) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/session/new", a.srv.HandleNew)
+	mux.HandleFunc("/session/confirm", func(w http.ResponseWriter, r *http.Request) {
+		if onConfirm != nil {
+			onConfirm()
+		}
+		a.srv.HandleConfirm(w, r)
+	})
+	return mux
 }
 
 func (a *app) onConfirm(w http.ResponseWriter, r *http.Request, c *server.Confirmed) {
@@ -101,7 +92,7 @@ func (a *app) onConfirm(w http.ResponseWriter, r *http.Request, c *server.Confir
 		server.WriteError(w, &server.Error{Status: http.StatusForbidden, Message: "client not allowed"})
 		return
 	}
-	key, err := httpsig.DeriveKey(c.Result, keyInfo)
+	key, err := c.Result.DeriveKey(keyInfo, 32)
 	if err != nil {
 		server.WriteError(w, &server.Error{Status: 500, Message: "internal error"})
 		return
@@ -109,32 +100,16 @@ func (a *app) onConfirm(w http.ResponseWriter, r *http.Request, c *server.Confir
 	a.mu.Lock()
 	a.sessions[c.SessionID] = key
 	a.mu.Unlock()
-	body, _ := json.Marshal(map[string]string{"session_id": c.SessionID, "hostname": h.Hostname})
 	w.Header().Set("Content-Type", "application/json")
-	if err := httpsig.SignConfirmResponse(w.Header(), 200, body, c.SessionID, key); err != nil {
-		server.WriteError(w, &server.Error{Status: 500, Message: "internal error"})
-		return
-	}
-	w.WriteHeader(200)
-	_, _ = w.Write(body)
+	_ = json.NewEncoder(w).Encode(map[string]string{"session_id": c.SessionID, "hostname": h.Hostname})
 }
 
-func (a *app) client(kp noiseauth.Keypair, verify bool) *client.Client {
-	c := &client.Client{
+func (a *app) client(kp noiseauth.Keypair) *client.Client {
+	return &client.Client{
 		Noise:      noiseauth.Config{Static: kp, Prologue: prologue},
 		NewURL:     a.ts.URL + "/session/new",
 		ConfirmURL: a.ts.URL + "/session/confirm",
 	}
-	if verify {
-		c.VerifyConfirm = func(s *client.Session) error {
-			key, err := httpsig.DeriveKey(s.Result, keyInfo)
-			if err != nil {
-				return err
-			}
-			return httpsig.VerifyConfirmResponse(s.ConfirmResponse, s.ConfirmRequest, s.ConfirmBody, s.ID, key, time.Minute)
-		}
-	}
-	return c
 }
 
 func (a *app) allow(kp noiseauth.Keypair) {
@@ -148,92 +123,35 @@ func payload(host string) []byte {
 	return b
 }
 
-// recorder keeps the last request it sent, so tests can replay it.
-type recorder struct {
-	last *http.Request
-	body []byte
-}
-
-func (r *recorder) RoundTrip(req *http.Request) (*http.Response, error) {
-	r.body, _ = io.ReadAll(req.Body)
-	r.last = req.Clone(req.Context())
-	req.Body = io.NopCloser(bytes.NewReader(r.body))
-	return http.DefaultTransport.RoundTrip(req)
-}
-
-func TestHandshakeAndSignedRequests(t *testing.T) {
+func TestHandshake(t *testing.T) {
 	a := newApp(t, nil)
 	ckp, _ := noiseauth.GenerateKeypair()
 	a.allow(ckp)
 
-	sess, err := a.client(ckp, true).Handshake(context.Background(), payload("host-1"))
+	sess, err := a.client(ckp).Handshake(context.Background(), payload("host-1"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(sess.Result.PeerStatic, a.serverK.Public) {
 		t.Fatal("server static key")
 	}
-	if !strings.Contains(string(sess.ConfirmBody), `"hostname":"host-1"`) {
-		t.Fatalf("confirm body: %s", sess.ConfirmBody)
-	}
-
-	key, _ := httpsig.DeriveKey(sess.Result, keyInfo)
-	rec := &recorder{}
-	hc := &http.Client{Transport: &httpsig.Transport{KeyID: sess.ID, Key: key, Base: rec}}
-	resp, err := hc.Post(a.ts.URL+"/echo", "text/plain", strings.NewReader("hi"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
 	var got map[string]string
-	if err := json.Unmarshal(body, &got); err != nil || got["echo"] != "hi" || got["data"] != "session:"+sess.ID {
-		t.Fatalf("echo: %s %v", body, err)
+	if err := json.Unmarshal(sess.ConfirmBody, &got); err != nil || got["session_id"] != sess.ID || got["hostname"] != "host-1" {
+		t.Fatalf("confirm body: %s %v", sess.ConfirmBody, err)
 	}
-
-	// Replaying the exact signed request is rejected (nonce already used).
-	replay := rec.last.Clone(context.Background())
-	replay.Body = io.NopCloser(bytes.NewReader(rec.body))
-	rr, err := http.DefaultTransport.RoundTrip(replay)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rb, _ := io.ReadAll(rr.Body)
-	rr.Body.Close()
-	if rr.StatusCode != 401 || !strings.Contains(string(rb), "replayed nonce") || rr.Header.Get("WWW-Authenticate") != "Signature" {
-		t.Fatalf("replay: %d %s", rr.StatusCode, rb)
-	}
-
-	// A dropped session yields ErrUnauthorized.
+	clientKey, _ := sess.Result.DeriveKey(keyInfo, 32)
 	a.mu.Lock()
-	delete(a.sessions, sess.ID)
+	serverKey := a.sessions[sess.ID]
 	a.mu.Unlock()
-	if _, err := hc.Post(a.ts.URL+"/echo", "text/plain", strings.NewReader("x")); !errors.Is(err, httpsig.ErrUnauthorized) {
-		t.Fatalf("dropped session: %v", err)
-	}
-}
-
-func TestResponseFromWrongKeyRejected(t *testing.T) {
-	a := newApp(t, nil)
-	ckp, _ := noiseauth.GenerateKeypair()
-	a.allow(ckp)
-	sess, err := a.client(ckp, true).Handshake(context.Background(), payload("h"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The server signs with the real key; a client holding another key must
-	// not accept the response (its request is also rejected → 401).
-	bad := bytes.Repeat([]byte{1}, 32)
-	hc := &http.Client{Transport: &httpsig.Transport{KeyID: sess.ID, Key: bad}}
-	if _, err := hc.Post(a.ts.URL+"/echo", "text/plain", strings.NewReader("x")); !errors.Is(err, httpsig.ErrUnauthorized) {
-		t.Fatalf("wrong key: %v", err)
+	if len(clientKey) != 32 || !bytes.Equal(clientKey, serverKey) {
+		t.Fatal("derived keys differ")
 	}
 }
 
 func TestNotAllowedClient(t *testing.T) {
 	a := newApp(t, nil)
 	ckp, _ := noiseauth.GenerateKeypair()
-	_, err := a.client(ckp, true).Handshake(context.Background(), payload("h"))
+	_, err := a.client(ckp).Handshake(context.Background(), payload("h"))
 	var se *client.StatusError
 	if !errors.As(err, &se) || se.StatusCode != http.StatusForbidden {
 		t.Fatalf("want 403, got %v", err)
@@ -332,49 +250,10 @@ func TestPendingLimitAndExpiry(t *testing.T) {
 	}
 }
 
-// Noise only: no httpsig at all. The application uses the handshake result
-// directly.
-func TestNoiseOnly(t *testing.T) {
-	skp, _ := noiseauth.GenerateKeypair()
-	var serverKey []byte
-	srv, err := server.New(server.Config{
-		Noise: noiseauth.Config{Static: skp},
-		OnConfirm: func(w http.ResponseWriter, r *http.Request, c *server.Confirmed) {
-			serverKey, _ = c.Result.DeriveKey("app/key", 32)
-			w.WriteHeader(http.StatusOK)
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /n", srv.HandleNew)
-	mux.HandleFunc("POST /c", srv.HandleConfirm)
-	ts := httptest.NewServer(mux)
-	defer ts.Close()
-
-	ckp, _ := noiseauth.GenerateKeypair()
-	c := &client.Client{Noise: noiseauth.Config{Static: ckp}, NewURL: ts.URL + "/n", ConfirmURL: ts.URL + "/c"}
-	sess, err := c.Handshake(context.Background(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	clientKey, _ := sess.Result.DeriveKey("app/key", 32)
-	if len(clientKey) != 32 || !bytes.Equal(clientKey, serverKey) {
-		t.Fatal("derived keys differ")
-	}
-}
-
 func TestClientPinsServerKey(t *testing.T) {
 	var confirms atomic.Int32
 	a := newApp(t, nil)
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /session/new", a.srv.HandleNew)
-	mux.HandleFunc("POST /session/confirm", func(w http.ResponseWriter, r *http.Request) {
-		confirms.Add(1)
-		a.srv.HandleConfirm(w, r)
-	})
-	a.ts.Config.Handler = mux
+	a.ts.Config.Handler = a.mux(func() { confirms.Add(1) })
 	ckp, _ := noiseauth.GenerateKeypair()
 	a.allow(ckp)
 
@@ -386,7 +265,7 @@ func TestClientPinsServerKey(t *testing.T) {
 			return nil
 		}
 	}
-	c := a.client(ckp, true)
+	c := a.client(ckp)
 	other, _ := noiseauth.GenerateKeypair()
 	c.Noise.VerifyPeer = pin(other.Public)
 	if _, err := c.Handshake(context.Background(), payload("h")); !errors.Is(err, noiseauth.ErrPeerRejected) {
@@ -414,12 +293,12 @@ func TestServerVerifyPeer(t *testing.T) {
 	a.allow(allowedKey)
 	stranger, _ := noiseauth.GenerateKeypair()
 	a.allow(stranger) // OnConfirm would accept it, VerifyPeer must not
-	_, err := a.client(stranger, true).Handshake(context.Background(), payload("h"))
+	_, err := a.client(stranger).Handshake(context.Background(), payload("h"))
 	var se *client.StatusError
 	if !errors.As(err, &se) || se.StatusCode != http.StatusForbidden || a.aborted.Load() != 1 {
 		t.Fatalf("want 403 + abort, got %v aborted=%d", err, a.aborted.Load())
 	}
-	if _, err := a.client(allowedKey, true).Handshake(context.Background(), payload("h")); err != nil {
+	if _, err := a.client(allowedKey).Handshake(context.Background(), payload("h")); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -3,12 +3,14 @@
 Client authentication over HTTP with a Noise `XX1_25519_ChaChaPoly_SHA256` handshake (two round trips),
 with optional RFC 9421 request signing keyed by the handshake.
 
-| Package | Contents | Dependencies |
-|---|---|---|
-| `noiseauth` | XX1 handshake core (transport agnostic), key helpers | `flynn/noise` |
-| `noiseauth/server` | `HandleNew` / `HandleConfirm` HTTP handlers, `PendingStore` | core |
-| `noiseauth/client` | HTTP handshake client | core |
-| `noiseauth/httpsig` (optional) | RFC 9421 hmac-sha256 profile, `Verifier` middleware, signing `Transport`, `KeyStore` / `NonceStore` | `yaronf/httpsign` |
+Two Go modules:
+
+| Module | Packages | Go | Dependencies |
+|---|---|---|---|
+| `github.com/jc-lab/noiseauth` | `noiseauth` (XX1 handshake core, transport agnostic; key helpers), `server` (`HandleNew` / `HandleConfirm`, `PendingStore`), `client` | 1.19 | `flynn/noise`, `x/crypto` |
+| `github.com/jc-lab/noiseauth/httpsig` (optional) | `httpsig`: RFC 9421 hmac-sha256 profile, `Verifier` middleware, signing `Transport`, `KeyStore` / `NonceStore` | 1.27 | core, `yaronf/httpsign` |
+
+`httpsig` is a separate module because `yaronf/httpsign` requires Go 1.27; Noise-only users do not pull it in.
 
 Out of scope: session lifetime (heartbeat, expiry, logout) and storage backends. Storage is behind
 interfaces; only in-memory implementations are included.
@@ -115,6 +117,18 @@ record in `Key.Data` to get it back in the handler without a second lookup.
 `LoadOrCreateKeyFile` (created with mode 0600 if missing).
 
 ## Development
+
+```sh
+go test -race ./...                   # core
+(cd httpsig && go test -race ./...)   # httpsig, built against ../ via a replace directive
+```
+
+CI also runs the core tests on Go 1.19, the minimum in `go.mod`.
+
+Releases are tagged per module: `vX.Y.Z` for the core and `httpsig/vX.Y.Z` for httpsig. Tag the core
+first, then point `httpsig/go.mod`'s `require github.com/jc-lab/noiseauth` at that tag. Core `v0.0.1` still
+contained the `httpsig` package, so the httpsig module must require a later core version.
+
 
 Source files carry an SPDX / Apache-2.0 header, checked in CI by
 [skywalking-eyes](https://github.com/apache/skywalking-eyes) (config: `.licenserc.yaml`). To add missing headers:

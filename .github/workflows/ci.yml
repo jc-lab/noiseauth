@@ -21,15 +21,36 @@ jobs:
       # Config: .licenserc.yaml. Fix locally with `license-eye header fix`.
       - uses: apache/skywalking-eyes/header@v0.9.0
 
-  test:
-    name: Go
+  core:
+    name: Core (Go ${{ matrix.go }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The minimum from go.mod, and the latest release.
+        go: ['1.19', stable]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: ${{ matrix.go }}
       - name: gofmt
+        if: matrix.go == 'stable'
         run: test -z "$(gofmt -l . | tee /dev/stderr)"
+      - run: go vet ./...
+      - run: go test -race ./...
+
+  httpsig:
+    name: httpsig module
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: httpsig
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: httpsig/go.mod
+          cache-dependency-path: httpsig/go.sum
       - run: go vet ./...
       - run: go test -race ./...

@@ -26,7 +26,6 @@
 package noiseauth
 
 import (
-	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -36,6 +35,7 @@ import (
 	"io"
 
 	"github.com/flynn/noise"
+	"golang.org/x/crypto/hkdf"
 )
 
 // DefaultPrologue is used when Config.Prologue is empty. Applications should
@@ -89,10 +89,18 @@ func (c *Config) verifyPeer(hs *noise.HandshakeState) error {
 		return nil
 	}
 	if err := c.VerifyPeer(append([]byte(nil), hs.PeerStatic()...)); err != nil {
-		return fmt.Errorf("%w: %w", ErrPeerRejected, err)
+		return &peerRejectedError{err}
 	}
 	return nil
 }
+
+// peerRejectedError matches ErrPeerRejected and unwraps to the VerifyPeer
+// error. (fmt.Errorf with two %w needs Go 1.20.)
+type peerRejectedError struct{ err error }
+
+func (e *peerRejectedError) Error() string        { return ErrPeerRejected.Error() + ": " + e.err.Error() }
+func (e *peerRejectedError) Unwrap() error        { return e.err }
+func (e *peerRejectedError) Is(target error) bool { return target == ErrPeerRejected }
 
 func (c *Config) prologue() []byte {
 	if len(c.Prologue) == 0 {
@@ -155,7 +163,11 @@ func (r *Result) DeriveKey(info string, size int) ([]byte, error) {
 	if len(r.ikm) == 0 {
 		return nil, errors.New("noiseauth: empty result")
 	}
-	return hkdf.Key(sha256.New, r.ikm, r.HandshakeHash, info, size)
+	out := make([]byte, size)
+	if _, err := io.ReadFull(hkdf.New(sha256.New, r.ikm, r.HandshakeHash, []byte(info)), out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func newResult(hs *noise.HandshakeState, c2s, s2c *noise.CipherState, initiator bool) (*Result, error) {
