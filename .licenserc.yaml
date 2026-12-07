@@ -1,0 +1,17 @@
+# License header config for apache/skywalking-eyes (license-eye).
+#   check: license-eye header check
+#   fix:   license-eye header fix
+header:
+  license:
+    spdx-id: Apache-2.0
+    copyright-owner: JC-Lab
+    # Fixed so that existing headers keep matching in later years.
+    copyright-year: '2026'
+    # Short form: copyright line + SPDX identifier; the full text is in LICENSE.
+    content: |
+      Copyright [year] [owner]
+      SPDX-License-Identifier: Apache-2.0
+  paths:
+    - '**/*.go'
+  # CI runs with read-only permissions; failures are reported in the job log.
+  comment: never
