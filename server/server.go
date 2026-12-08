@@ -11,12 +11,21 @@
 //	mux.HandleFunc("POST /api/session/new", srv.HandleNew)
 //	mux.HandleFunc("POST /api/session/confirm", srv.HandleConfirm)
 //
+// For any other transport (a WebSocket protocol, gRPC, raw TCP, ...) carry
+// msg1..msg3 in your own messages and call Begin and Confirm, which share the
+// pending store and limits with the HTTP handlers:
+//
+//	st, err := srv.Begin(ctx, source, msg1)     // reply with st.Msg2 (it carries the session id)
+//	c, err := srv.Confirm(ctx, sessionID, msg3) // authorize c.PeerStatic, then reply
+//
+// The client side is client.Client with a custom client.Transport.
 // The server only runs the handshake. Deciding whether the client's static
 // key is allowed, creating a session, and answering the confirm request are
 // the job of Config.OnConfirm.
 package server
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -144,17 +153,31 @@ func New(cfg Config) (*Server, error) {
 	return &Server{cfg: cfg}, nil
 }
 
-// HandleNew consumes msg1 and answers msg2. The client is still anonymous.
-func (s *Server) HandleNew(w http.ResponseWriter, r *http.Request) {
-	msg1, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.cfg.MaxMessageSize))
-	if err != nil {
-		s.fail(w, r, &Error{Status: http.StatusBadRequest, Message: "bad request body", Cause: err})
-		return
+// Started is the outcome of Begin: msg2 to send back to the client, and the
+// pending handshake it opened.
+type Started struct {
+	SessionID     string
+	ConfirmBefore time.Time
+	Msg2          []byte
+}
+
+// Begin runs the server side of round trip 1 over any transport: it consumes
+// msg1, stores the pending handshake under a new session id, and returns msg2
+// for the caller to deliver. source is the per-source limit unit of the
+// requester (see SourceKey; "" puts every requester in one unit).
+//
+// Errors are *Error; Status uses HTTP status codes as a classification (400
+// invalid msg1, 413 too large, 429 ErrSourceFull, 503 ErrPendingFull, 500
+// internal) even when the transport is not HTTP. Config.OnNew, OnError and
+// Source are HTTP-only and not called here: if the caller fails after Begin
+// (e.g. msg2 cannot be delivered), it should call Cancel.
+func (s *Server) Begin(ctx context.Context, source string, msg1 []byte) (*Started, error) {
+	if int64(len(msg1)) > s.cfg.MaxMessageSize {
+		return nil, &Error{Status: http.StatusRequestEntityTooLarge, Message: "message too large"}
 	}
 	sid, err := s.cfg.NewID()
 	if err != nil {
-		s.fail(w, r, &Error{Status: http.StatusInternalServerError, Message: "internal error", Cause: err})
-		return
+		return nil, &Error{Status: http.StatusInternalServerError, Message: "internal error", Cause: err}
 	}
 	now := s.cfg.Now()
 	confirmBefore := now.Add(s.cfg.ConfirmTimeout)
@@ -162,37 +185,100 @@ func (s *Server) HandleNew(w http.ResponseWriter, r *http.Request) {
 		SessionID: sid, ConfirmBeforeMs: confirmBefore.UnixMilli(),
 	})
 	if err != nil {
-		s.fail(w, r, &Error{Status: http.StatusBadRequest, Message: "invalid handshake message", Cause: err})
-		return
+		return nil, &Error{Status: http.StatusBadRequest, Message: "invalid handshake message", Cause: err}
 	}
 	state, err := pending.MarshalBinary()
 	if err != nil {
-		s.fail(w, r, &Error{Status: http.StatusInternalServerError, Message: "internal error", Cause: err})
-		return
+		return nil, &Error{Status: http.StatusInternalServerError, Message: "internal error", Cause: err}
 	}
-	err = s.cfg.Pending.Put(r.Context(), PendingHandshake{
-		ID: sid, Source: s.cfg.Source(r), ExpiresAt: confirmBefore, State: state,
+	err = s.cfg.Pending.Put(ctx, PendingHandshake{
+		ID: sid, Source: source, ExpiresAt: confirmBefore, State: state,
 	}, now)
 	switch {
 	case errors.Is(err, ErrSourceFull):
-		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(s.cfg.ConfirmTimeout)))
-		s.fail(w, r, &Error{Status: http.StatusTooManyRequests, Message: "too many pending handshakes from this address, retry later", Cause: err})
-		return
+		return nil, &Error{Status: http.StatusTooManyRequests, Message: "too many pending handshakes from this address, retry later", Cause: err}
 	case errors.Is(err, ErrPendingFull):
-		s.fail(w, r, &Error{Status: http.StatusServiceUnavailable, Message: "too many pending handshakes, retry later", Cause: err})
-		return
+		return nil, &Error{Status: http.StatusServiceUnavailable, Message: "too many pending handshakes, retry later", Cause: err}
 	case err != nil:
-		s.fail(w, r, &Error{Status: http.StatusInternalServerError, Message: "internal error", Cause: err})
+		return nil, &Error{Status: http.StatusInternalServerError, Message: "internal error", Cause: err}
+	}
+	return &Started{SessionID: sid, ConfirmBefore: confirmBefore, Msg2: msg2}, nil
+}
+
+// Cancel drops the pending handshake for sessionID, if any, so it can no
+// longer be confirmed and no longer counts against the store's limits.
+func (s *Server) Cancel(ctx context.Context, sessionID string) error {
+	_, err := s.cfg.Pending.Take(ctx, sessionID, s.cfg.Now())
+	return err
+}
+
+// Confirm runs the server side of round trip 2 over any transport: it
+// consumes msg3 for the pending handshake sessionID and returns the completed
+// handshake. The caller then authorizes c.PeerStatic (unless
+// Noise.VerifyPeer did) and answers the client in its own protocol.
+//
+// Each pending handshake can be tried once: when sessionID is not empty it
+// is removed from the store whatever the outcome, so on error the caller may
+// drop any state it created for sessionID. Errors are *Error, classified as
+// in Begin (400 missing id or invalid msg3, 403 rejected by
+// Noise.VerifyPeer, 404 unknown or expired, 413 too large, 500 internal).
+// Config.OnConfirm, OnAbort and OnError are HTTP-only and not called here.
+func (s *Server) Confirm(ctx context.Context, sessionID string, msg3 []byte) (*Confirmed, error) {
+	c, _, err := s.confirm(ctx, sessionID, msg3)
+	return c, err
+}
+
+// confirm reports aborted=true when a pending handshake was taken but failed
+// to complete (the case Config.OnAbort is told about); err.Cause is then the
+// handshake error.
+func (s *Server) confirm(ctx context.Context, sid string, msg3 []byte) (c *Confirmed, aborted bool, err error) {
+	if sid == "" {
+		return nil, false, &Error{Status: http.StatusBadRequest, Message: "missing session id"}
+	}
+	p, err := s.cfg.Pending.Take(ctx, sid, s.cfg.Now())
+	if err != nil {
+		return nil, false, &Error{Status: http.StatusInternalServerError, Message: "internal error", Cause: err, SessionID: sid}
+	}
+	if p == nil {
+		return nil, false, &Error{Status: http.StatusNotFound, Message: "unknown or expired pending session", SessionID: sid}
+	}
+	if int64(len(msg3)) > s.cfg.MaxMessageSize {
+		return nil, false, &Error{Status: http.StatusRequestEntityTooLarge, Message: "message too large", SessionID: sid}
+	}
+	payload, res, err := finish(s.cfg.Noise, p.State, msg3)
+	if err != nil {
+		if errors.Is(err, noiseauth.ErrPeerRejected) {
+			return nil, true, &Error{Status: http.StatusForbidden, Message: "client not allowed", Cause: err, SessionID: sid}
+		}
+		return nil, true, &Error{Status: http.StatusBadRequest, Message: "invalid handshake message", Cause: err, SessionID: sid}
+	}
+	return &Confirmed{SessionID: sid, PeerStatic: res.PeerStatic, Payload: payload, Result: res}, false, nil
+}
+
+// HandleNew consumes msg1 and answers msg2. The client is still anonymous.
+func (s *Server) HandleNew(w http.ResponseWriter, r *http.Request) {
+	msg1, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.cfg.MaxMessageSize))
+	if err != nil {
+		s.fail(w, r, &Error{Status: http.StatusBadRequest, Message: "bad request body", Cause: err})
+		return
+	}
+	st, err := s.Begin(r.Context(), s.cfg.Source(r), msg1)
+	if err != nil {
+		e := err.(*Error)
+		if errors.Is(e, ErrSourceFull) {
+			w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(s.cfg.ConfirmTimeout)))
+		}
+		s.fail(w, r, e)
 		return
 	}
 	if s.cfg.OnNew != nil {
-		if err := s.cfg.OnNew(r, sid, confirmBefore); err != nil {
-			_, _ = s.cfg.Pending.Take(r.Context(), sid, now)
+		if err := s.cfg.OnNew(r, st.SessionID, st.ConfirmBefore); err != nil {
+			_ = s.Cancel(r.Context(), st.SessionID)
 			var e *Error
 			if !errors.As(err, &e) {
 				e = &Error{Status: http.StatusInternalServerError, Message: "internal error", Cause: err}
 			}
-			e.SessionID = sid
+			e.SessionID = st.SessionID
 			s.fail(w, r, e)
 			return
 		}
@@ -202,7 +288,7 @@ func (s *Server) HandleNew(w http.ResponseWriter, r *http.Request) {
 	h.Set("Content-Type", "application/octet-stream")
 	h.Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(msg2)
+	_, _ = w.Write(st.Msg2)
 }
 
 // HandleConfirm consumes msg3 for the pending handshake named by the
@@ -220,29 +306,16 @@ func (s *Server) HandleConfirm(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, &Error{Status: http.StatusBadRequest, Message: "missing " + noiseauth.HeaderSessionID + " header"})
 		return
 	}
-	p, err := s.cfg.Pending.Take(r.Context(), sid, s.cfg.Now())
+	c, aborted, err := s.confirm(r.Context(), sid, msg3)
 	if err != nil {
-		s.fail(w, r, &Error{Status: http.StatusInternalServerError, Message: "internal error", Cause: err, SessionID: sid})
-		return
-	}
-	if p == nil {
-		s.fail(w, r, &Error{Status: http.StatusNotFound, Message: "unknown or expired pending session", SessionID: sid})
-		return
-	}
-
-	payload, res, err := finish(s.cfg.Noise, p.State, msg3)
-	if err != nil {
-		if s.cfg.OnAbort != nil {
-			s.cfg.OnAbort(r, sid, err)
+		e := err.(*Error)
+		if aborted && s.cfg.OnAbort != nil {
+			s.cfg.OnAbort(r, sid, e.Cause)
 		}
-		if errors.Is(err, noiseauth.ErrPeerRejected) {
-			s.fail(w, r, &Error{Status: http.StatusForbidden, Message: "client not allowed", Cause: err, SessionID: sid})
-			return
-		}
-		s.fail(w, r, &Error{Status: http.StatusBadRequest, Message: "invalid handshake message", Cause: err, SessionID: sid})
+		s.fail(w, r, e)
 		return
 	}
-	s.cfg.OnConfirm(w, r, &Confirmed{SessionID: sid, PeerStatic: res.PeerStatic, Payload: payload, Result: res})
+	s.cfg.OnConfirm(w, r, c)
 }
 
 func finish(cfg noiseauth.Config, state, msg3 []byte) ([]byte, *noiseauth.Result, error) {

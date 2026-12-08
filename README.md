@@ -7,7 +7,7 @@ Two Go modules:
 
 | Module | Packages | Go | Dependencies |
 |---|---|---|---|
-| `github.com/jc-lab/noiseauth` | `noiseauth` (XX1 handshake core, transport agnostic; key helpers), `server` (`HandleNew` / `HandleConfirm`, `PendingStore`), `client` | 1.19 | `flynn/noise`, `x/crypto` |
+| `github.com/jc-lab/noiseauth` | `noiseauth` (XX1 handshake core, transport agnostic; key helpers), `server` (`HandleNew` / `HandleConfirm`, transport-agnostic `Begin` / `Confirm`, `PendingStore`), `client` (HTTP or custom `Transport`) | 1.19 | `flynn/noise`, `x/crypto` |
 | `github.com/jc-lab/noiseauth/httpsig` (optional) | `httpsig`: RFC 9421 hmac-sha256 profile, `Verifier` middleware, signing `Transport`, `KeyStore` / `NonceStore` | 1.27 | core, `yaronf/httpsign` |
 
 `httpsig` is a separate module because `yaronf/httpsign` requires Go 1.27; Noise-only users do not pull it in.
@@ -82,6 +82,39 @@ c := &client.Client{
 }
 sess, err := c.Handshake(ctx, msg3Payload) // sess.ID, sess.Result, sess.ConfirmBody
 ```
+
+## Custom transports (WebSocket, gRPC, ...)
+
+The handshake is three opaque messages; any request/response protocol can carry them. The server's
+`Begin` / `Confirm` do what `HandleNew` / `HandleConfirm` do, minus HTTP, and share the same `PendingStore`
+and limits. The HTTP handlers are built on them.
+
+```go
+// server: inside your own protocol's message handler
+st, err := srv.Begin(ctx, source, msg1)     // reply with st.Msg2
+c, err := srv.Confirm(ctx, sessionID, msg3) // authorize c.PeerStatic, derive keys, reply
+srv.Cancel(ctx, st.SessionID)               // if you fail after Begin (e.g. msg2 not delivered)
+```
+
+- Errors are `*server.Error`. `Status` keeps the HTTP code as a classification (400, 403, 404, 413, 429,
+  503, 500) and `Message` is safe to send to the client. `errors.Is` works for `ErrSourceFull`, `ErrPendingFull`
+  and `noiseauth.ErrPeerRejected`.
+- `OnNew`, `OnConfirm`, `OnAbort`, `OnError` and `Source` take `*http.Request` and are used only by the HTTP
+  handlers. With `Begin` / `Confirm`, do that work around the calls. `Confirm` removes the pending handshake
+  whatever the outcome, so on error you can drop anything you created for that session id.
+
+```go
+// client: implement client.Transport over your connection
+type Transport interface {
+	New(ctx context.Context, msg1 []byte) (msg2 []byte, err error)
+	Confirm(ctx context.Context, sessionID string, msg3 []byte) (response []byte, err error)
+}
+
+c := &client.Client{Noise: cfg, Transport: myWSTransport}
+sess, err := c.Handshake(ctx, msg3Payload) // sess.ConfirmBody = Transport.Confirm's response
+```
+
+`transport_test.go` runs the whole handshake over a toy framed protocol on `net.Pipe`.
 
 ## httpsig
 

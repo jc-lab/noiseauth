@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package client runs the client side of a noiseauth handshake over HTTP
-// (see noiseauth/server). It returns the handshake result; what the
+// (see noiseauth/server), or over any other protocol through Transport. It returns the handshake result; what the
 // application does with it (sign requests with noiseauth/httpsig, keep a
 // session alive, ...) is up to the caller.
 package client
@@ -31,13 +31,17 @@ type Client struct {
 	// accepted.
 	Noise noiseauth.Config
 	// NewURL and ConfirmURL are the absolute URLs of the server's
-	// HandleNew and HandleConfirm.
+	// HandleNew and HandleConfirm. Unused when Transport is set.
 	NewURL, ConfirmURL string
 	// HTTP is the client used for both round trips. Default:
-	// http.DefaultClient.
+	// http.DefaultClient. Unused when Transport is set.
 	HTTP *http.Client
 	// MaxResponseSize caps response bodies. Default: DefaultMaxResponseSize.
+	// Unused when Transport is set.
 	MaxResponseSize int64
+	// Transport, if set, carries the handshake instead of HTTP POSTs to
+	// NewURL and ConfirmURL.
+	Transport Transport
 	// VerifyConfirm, if set, checks the confirm response before Handshake
 	// returns (e.g. its RFC 9421 signature, see noiseauth/httpsig). A
 	// non-nil error fails the handshake.
@@ -51,7 +55,9 @@ type Session struct {
 	Result        *noiseauth.Result
 
 	// The confirm exchange (body already read into ConfirmBody), for
-	// VerifyConfirm and for decoding the application's response.
+	// VerifyConfirm and for decoding the application's response. With a
+	// custom Transport, ConfirmBody is what Transport.Confirm returned and
+	// ConfirmRequest / ConfirmResponse are nil.
 	ConfirmRequest  *http.Request
 	ConfirmResponse *http.Response
 	ConfirmBody     []byte
@@ -69,12 +75,46 @@ func (e *StatusError) Error() string {
 	return fmt.Sprintf("%s: HTTP %d: %s", e.URL, e.StatusCode, strings.TrimSpace(string(e.Body)))
 }
 
+// Transport carries the two round trips of a handshake over a protocol of
+// the application's choosing (a WebSocket protocol, gRPC, raw TCP, ...). The
+// server side of such a protocol calls server.Server.Begin and Confirm.
+// Implementations should cap the size of what they receive.
+type Transport interface {
+	// New delivers msg1 and returns the server's msg2.
+	New(ctx context.Context, msg1 []byte) (msg2 []byte, err error)
+	// Confirm delivers msg3 for sessionID and returns the server's answer
+	// (application-defined; it becomes Session.ConfirmBody).
+	Confirm(ctx context.Context, sessionID string, msg3 []byte) (response []byte, err error)
+}
+
 // Handshake runs both round trips. payload is sent encrypted in msg3
 // (application-defined; may be nil).
 func (c *Client) Handshake(ctx context.Context, payload []byte) (*Session, error) {
-	if c.NewURL == "" || c.ConfirmURL == "" {
-		return nil, errors.New("noiseauth/client: NewURL and ConfirmURL are required")
+	var (
+		newFn     func(ctx context.Context, msg1 []byte) ([]byte, error)
+		confirmFn func(ctx context.Context, s *Session, msg3 []byte) error
+	)
+	if c.Transport != nil {
+		newFn = c.Transport.New
+		confirmFn = func(ctx context.Context, s *Session, msg3 []byte) error {
+			body, err := c.Transport.Confirm(ctx, s.ID, msg3)
+			s.ConfirmBody = body
+			return err
+		}
+	} else {
+		if c.NewURL == "" || c.ConfirmURL == "" {
+			return nil, errors.New("noiseauth/client: NewURL and ConfirmURL (or Transport) are required")
+		}
+		newFn = func(ctx context.Context, msg1 []byte) ([]byte, error) {
+			_, _, msg2, err := c.post(ctx, c.NewURL, msg1, "")
+			return msg2, err
+		}
+		confirmFn = func(ctx context.Context, s *Session, msg3 []byte) (err error) {
+			s.ConfirmRequest, s.ConfirmResponse, s.ConfirmBody, err = c.post(ctx, c.ConfirmURL, msg3, s.ID)
+			return err
+		}
 	}
+
 	hs, err := noiseauth.NewInitiator(c.Noise)
 	if err != nil {
 		return nil, err
@@ -83,7 +123,7 @@ func (c *Client) Handshake(ctx context.Context, payload []byte) (*Session, error
 	if err != nil {
 		return nil, err
 	}
-	_, _, msg2, err := c.post(ctx, c.NewURL, msg1, "")
+	msg2, err := newFn(ctx, msg1)
 	if err != nil {
 		return nil, err
 	}
@@ -95,17 +135,13 @@ func (c *Client) Handshake(ctx context.Context, payload []byte) (*Session, error
 	if err != nil {
 		return nil, err
 	}
-	req, resp, body, err := c.post(ctx, c.ConfirmURL, msg3, ns.SessionID)
-	if err != nil {
-		return nil, err
-	}
 	s := &Session{
-		ID:              ns.SessionID,
-		ConfirmBefore:   time.UnixMilli(ns.ConfirmBeforeMs),
-		Result:          res,
-		ConfirmRequest:  req,
-		ConfirmResponse: resp,
-		ConfirmBody:     body,
+		ID:            ns.SessionID,
+		ConfirmBefore: time.UnixMilli(ns.ConfirmBeforeMs),
+		Result:        res,
+	}
+	if err := confirmFn(ctx, s, msg3); err != nil {
+		return nil, err
 	}
 	if c.VerifyConfirm != nil {
 		if err := c.VerifyConfirm(s); err != nil {
